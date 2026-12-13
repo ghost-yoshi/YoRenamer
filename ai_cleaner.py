@@ -22,47 +22,73 @@ Réponse :
 À TRAITER :
 """
 
-PROXY_URL = "https://ghost-yoshi-proxy-gemini-1gyr.vercel.app/ask"
+import json
+import os
+import time
 
-import json, requests
+import requests
+
+
 class QueryCleaner:
 
-    def __init__(self, url, api_key, batch_size=12):
+    def __init__(self, url, api_key, batch_size=12, retries=2, bypass_token=None):
         if not url or not api_key:
             raise ValueError("PROXY_URL ou PROXY_TOKEN manquant : vérifie ton .env")
         self.url = url
         self.api_key = api_key
         self.batch_size = batch_size
+        self.retries = retries
+        # Déploiement Vercel protégé : jeton "Protection Bypass for Automation"
+        self.bypass_token = bypass_token or os.getenv("PROXY_BYPASS")
 
     def clean_batch(self, filenames):
         """filenames: liste de noms. Retourne {nom_fichier: requête}."""
+        if not filenames:
+            return {}
+
         lines = "\n".join(
             f"{i}: {name}" for i, name in enumerate(filenames, 1)
         )
+        params = {"prompt": PROMPT + lines, "token": self.api_key}
+        headers = (
+            {"x-vercel-protection-bypass": self.bypass_token}
+            if self.bypass_token else None
+        )
 
-        body = {
-            "contents": [ {"parts": [{"text": PROMPT+lines}]}],
-            "generationConfig": {
-                "temperature":0,
-                "responseMimeType": 'application/json'
-            }
-        }
+        last_error = "erreur inconnue"
+        for attempt in range(self.retries + 1):
+            try:
+                r = requests.get(self.url, params=params, headers=headers, timeout=60)
+            except requests.Timeout:
+                last_error = "délai dépassé (60s)"
+            except requests.RequestException as e:
+                # Ne jamais inclure l'URL : elle contient le token
+                last_error = f"réseau : {type(e).__name__}"
+            else:
+                if r.status_code >= 400:
+                    last_error = f"HTTP {r.status_code}"
+                else:
+                    try:
+                        answer = r.json().get("answer", "")
+                    except ValueError:
+                        last_error = "réponse non JSON"
+                    else:
+                        items = self._parse_json_list(answer)
+                        if not items:
+                            last_error = "réponse sans tableau JSON"
+                        else:
+                            return {
+                                filenames[it["id"] - 1]: str(it["query"]).strip()
+                                for it in items
+                                if isinstance(it, dict)
+                                and isinstance(it.get("id"), int)
+                                and 1 <= it["id"] <= len(filenames)
+                                and str(it.get("query", "")).strip()
+                            }
+            if attempt < self.retries:
+                time.sleep(1)
 
-        r = requests.get(
-                    self.url,
-                    params={"prompt": PROMPT + lines, "token": self.api_key},
-                    timeout=60,
-                    )
-
-        r.raise_for_status()
-        answer = r.json().get("answer", "")
-        items = self._parse_json_list(answer)
-        return {
-            filenames[it["id"] - 1]: it["query"]
-            for it in items if isinstance(it.get("id"), int)
-            and 1 <= it["id"] <= len(filenames)
-            and str(it.get("query", "")).strip()
-        }
+        raise RuntimeError(f"Appel IA échoué après {self.retries + 1} essais ({last_error}).")
 
     @staticmethod
     def _parse_json_list(text):
@@ -70,6 +96,7 @@ class QueryCleaner:
         if start == -1 or end == -1:
             return []
         try:
-            return json.loads(text[start:end + 1])
+            items = json.loads(text[start:end + 1])
+            return items if isinstance(items, list) else []
         except json.JSONDecodeError:
             return []

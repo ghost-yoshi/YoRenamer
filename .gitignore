@@ -1,2 +1,4 @@
-.venv
-V2*.env
+.venv/
+.env
+__pycache__/
+*.py[cod]
